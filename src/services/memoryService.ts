@@ -222,11 +222,14 @@ export async function addChatPrompts(
   let added = 0;
   await updateMemory(folder, (memory) => {
     const existing = memory.chatPrompts ?? [];
+    // Prompts saved by older versions use a different id, so the session and text are compared too.
     const known = new Set(existing.map((prompt) => prompt.id));
+    const knownText = new Set(existing.map(promptTextKey));
     const fresh: ChatPrompt[] = [];
     for (const prompt of prompts) {
-      if (!known.has(prompt.id)) {
+      if (!known.has(prompt.id) && !knownText.has(promptTextKey(prompt))) {
         known.add(prompt.id);
+        knownText.add(promptTextKey(prompt));
         fresh.push(prompt);
       }
     }
@@ -236,10 +239,16 @@ export async function addChatPrompts(
     }
 
     added = fresh.length;
-    memory.chatPrompts = capChatPrompts([...existing, ...fresh]);
+    const merged = [...existing, ...fresh];
+    merged.sort((left, right) => (Date.parse(left.capturedAt) || 0) - (Date.parse(right.capturedAt) || 0));
+    memory.chatPrompts = capChatPrompts(merged);
     return true;
   });
   return added;
+}
+
+function promptTextKey(prompt: ChatPrompt): string {
+  return `${prompt.sessionId}\n${prompt.text}`;
 }
 
 export function capChatPrompts(prompts: ChatPrompt[]): ChatPrompt[] {

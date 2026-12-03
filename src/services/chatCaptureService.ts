@@ -2,7 +2,7 @@ import * as vscode from "vscode";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { ChatPrompt } from "../models/projectMemory";
 import { redactSecrets } from "../utils/memorySanitizer";
 import {
@@ -21,6 +21,12 @@ const HOOK_SCRIPT_NAME = "capture.cjs";
 const HOOK_SCRIPT_SOURCE = ["hook", "contextbridge-capture.cjs"];
 const PROMPT_ASKED_KEY = "contextbridge.chatCapture.promptAsked";
 const DRAIN_DELAY_MS = 250;
+const SESSION_SYNC_DELAY_MS = 1500;
+const CAPTURE_STATE_NAME = "state.json";
+const SESSION_STATE_DIRECTORY = "session-state";
+const SESSION_EVENTS_FILE = "events.jsonl";
+const SESSION_WORKSPACE_FILE = "workspace.yaml";
+const MAX_SESSION_LOG_BYTES = 50 * 1024 * 1024;
 
 export function copilotHomeDirectory(): string {
   return process.env.COPILOT_HOME?.trim() || path.join(os.homedir(), ".copilot");
@@ -32,6 +38,34 @@ function hookConfigPath(): string {
 
 function hookScriptPath(): string {
   return path.join(copilotHomeDirectory(), "contextbridge", HOOK_SCRIPT_NAME);
+}
+
+function captureStatePath(): string {
+  return path.join(copilotHomeDirectory(), "contextbridge", CAPTURE_STATE_NAME);
+}
+
+export function copilotSessionStateDirectory(): string {
+  return path.join(copilotHomeDirectory(), SESSION_STATE_DIRECTORY);
+}
+
+// Same id as the hook script builds, so a prompt seen by the hook and in the session log is saved once.
+export function chatPromptId(sessionId: string, text: string): string {
+  return createHash("sha256").update(`${sessionId}\n${text}`).digest("hex").slice(0, 32);
+}
+
+// The time capture was turned on. Prompts sent before it are never saved.
+export async function readCaptureStartedAt(): Promise<number | undefined> {
+  try {
+    const parsed = JSON.parse(await fs.readFile(captureStatePath(), "utf8")) as { enabledAt?: unknown };
+    const time = typeof parsed.enabledAt === "string" ? Date.parse(parsed.enabledAt) : Number.NaN;
+    return Number.isNaN(time) ? undefined : time;
+  } catch {
+    return undefined;
+  }
+}
+
+async function writeCaptureStartedAt(time: Date): Promise<void> {
+  await writeFileAtomic(captureStatePath(), `${JSON.stringify({ enabledAt: time.toISOString() }, null, 2)}\n`);
 }
 
 export function buildHookConfig(executablePath: string, scriptPath: string): string {
@@ -63,6 +97,10 @@ export async function isChatCaptureInstalled(): Promise<boolean> {
 }
 
 export async function installChatCaptureHook(extensionUri: vscode.Uri): Promise<void> {
+  if (!(await isChatCaptureInstalled()) || (await readCaptureStartedAt()) === undefined) {
+    await writeCaptureStartedAt(new Date());
+  }
+
   const source = vscode.Uri.joinPath(extensionUri, ...HOOK_SCRIPT_SOURCE).fsPath;
   const script = await fs.readFile(source, "utf8");
   const scriptPath = hookScriptPath();
@@ -75,6 +113,7 @@ export async function installChatCaptureHook(extensionUri: vscode.Uri): Promise<
 export async function removeChatCaptureHook(): Promise<void> {
   await fs.rm(hookConfigPath(), { force: true });
   await fs.rm(hookScriptPath(), { force: true });
+  await fs.rm(captureStatePath(), { force: true });
   try {
     await fs.rmdir(path.dirname(hookScriptPath()));
   } catch {
@@ -123,7 +162,7 @@ export function parseInboxLines(contents: string): ChatPrompt[] {
   return prompts;
 }
 
-function toChatPrompt(value: unknown): ChatPrompt | undefined {
+export function toChatPrompt(value: unknown): ChatPrompt | undefined {
   if (typeof value !== "object" || value === null) {
     return undefined;
   }
@@ -192,6 +231,172 @@ async function drainInboxNow(folder: vscode.WorkspaceFolder): Promise<number> {
   return added;
 }
 
+interface SessionLogStamp {
+  mtimeMs: number;
+  size: number;
+}
+
+const processedSessionLogs = new Map<string, SessionLogStamp>();
+
+// Copilot does not always run the hook for the first prompt after capture is turned on,
+// because it loads hook files lazily. Copilot also writes every prompt to its own session
+// log, so prompts sent in this project since capture was turned on are read from there.
+export function syncFromCopilotSessions(folder: vscode.WorkspaceFolder): Promise<number> {
+  const run = drainChain.then(() => syncFromCopilotSessionsNow(folder));
+  drainChain = run.catch(() => undefined);
+  return run;
+}
+
+async function syncFromCopilotSessionsNow(folder: vscode.WorkspaceFolder): Promise<number> {
+  if (!(await isChatCaptureInstalled()) || !(await memoryExists(folder))) {
+    return 0;
+  }
+
+  const since = await readCaptureStartedAt();
+  if (since === undefined) {
+    return 0;
+  }
+
+  const root = copilotSessionStateDirectory();
+  let sessions: string[];
+  try {
+    sessions = (await fs.readdir(root, { withFileTypes: true }))
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name);
+  } catch {
+    return 0;
+  }
+
+  const prompts: ChatPrompt[] = [];
+  const stamps = new Map<string, SessionLogStamp>();
+  for (const session of sessions) {
+    const directory = path.join(root, session);
+    const eventsPath = path.join(directory, SESSION_EVENTS_FILE);
+    let stamp: SessionLogStamp;
+    try {
+      const stat = await fs.stat(eventsPath);
+      stamp = { mtimeMs: stat.mtimeMs, size: stat.size };
+    } catch {
+      continue;
+    }
+
+    if (stamp.mtimeMs < since || stamp.size > MAX_SESSION_LOG_BYTES) {
+      continue;
+    }
+
+    const cacheKey = `${folder.uri.fsPath}\n${eventsPath}`;
+    const seen = processedSessionLogs.get(cacheKey);
+    if (seen && seen.mtimeMs === stamp.mtimeMs && seen.size === stamp.size) {
+      continue;
+    }
+
+    try {
+      const cwd = parseSessionCwd(await fs.readFile(path.join(directory, SESSION_WORKSPACE_FILE), "utf8"));
+      if (cwd && isSameOrInside(folder.uri.fsPath, cwd)) {
+        prompts.push(...parseSessionPrompts(await fs.readFile(eventsPath, "utf8"), session, since));
+      }
+      stamps.set(cacheKey, stamp);
+    } catch {
+      // The session is being written or cannot be read. The next sync tries again.
+    }
+  }
+
+  const added = prompts.length > 0 ? await addChatPrompts(folder, prompts) : 0;
+  // Remember the logs only after their prompts are saved, so a failed save is retried.
+  for (const [key, stamp] of stamps) {
+    processedSessionLogs.set(key, stamp);
+  }
+  return added;
+}
+
+export function parseSessionCwd(workspaceYaml: string): string | undefined {
+  const match = /^cwd:[ \t]*(.+?)[ \t]*\r?$/m.exec(workspaceYaml);
+  if (!match) {
+    return undefined;
+  }
+
+  const value = match[1];
+  if (value.length >= 2 && value.startsWith("'") && value.endsWith("'")) {
+    return value.slice(1, -1).replace(/''/g, "'");
+  }
+  if (value.length >= 2 && value.startsWith("\"") && value.endsWith("\"")) {
+    try {
+      return JSON.parse(value) as string;
+    } catch {
+      return value.slice(1, -1);
+    }
+  }
+  return value;
+}
+
+export function parseSessionPrompts(contents: string, sessionId: string, since: number): ChatPrompt[] {
+  const prompts: ChatPrompt[] = [];
+  for (const line of contents.split("\n")) {
+    if (!line.includes("\"user.message\"")) {
+      continue;
+    }
+
+    let event: { type?: unknown; timestamp?: unknown; data?: { content?: unknown } };
+    try {
+      event = JSON.parse(line) as typeof event;
+    } catch {
+      continue;
+    }
+
+    const text = event.data?.content;
+    const time = typeof event.timestamp === "string" ? Date.parse(event.timestamp) : Number.NaN;
+    if (event.type !== "user.message" || typeof text !== "string" || Number.isNaN(time) || time < since) {
+      continue;
+    }
+
+    const prompt = toChatPrompt({
+      id: chatPromptId(sessionId, text),
+      sessionId,
+      capturedAt: new Date(time).toISOString(),
+      text,
+    });
+    if (prompt) {
+      prompts.push(prompt);
+    }
+  }
+  return prompts;
+}
+
+function isSameOrInside(parent: string, child: string): boolean {
+  const normalize = (value: string): string => {
+    const resolved = path.resolve(value);
+    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  };
+  const relative = path.relative(normalize(parent), normalize(child));
+  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+}
+
+// Saves every captured prompt that is not yet in memory.json. Run it before memory leaves the project.
+export async function saveCapturedPrompts(
+  folder: vscode.WorkspaceFolder,
+  outputChannel?: vscode.OutputChannel,
+): Promise<number> {
+  let added = 0;
+  try {
+    added += await drainInbox(folder);
+  } catch (error) {
+    outputChannel?.appendLine(`Could not save captured chat prompts: ${errorMessage(error)}`);
+  }
+  try {
+    added += await syncFromCopilotSessions(folder);
+  } catch (error) {
+    outputChannel?.appendLine(`Could not read Copilot session prompts: ${errorMessage(error)}`);
+  }
+  if (added > 0) {
+    outputChannel?.appendLine(`Saved ${added} Copilot chat prompt(s) to project memory.`);
+  }
+  return added;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 export function registerChatCapture(
   context: vscode.ExtensionContext,
   outputChannel: vscode.OutputChannel,
@@ -224,15 +429,7 @@ export function registerChatCapture(
       return;
     }
 
-    try {
-      const added = await drainInbox(folder);
-      if (added > 0) {
-        outputChannel.appendLine(`Saved ${added} Copilot chat prompt(s) to project memory.`);
-      }
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      outputChannel.appendLine(`Could not save captured chat prompts: ${message}`);
-    }
+    await saveCapturedPrompts(folder, outputChannel);
     await updateStatusBar();
   };
 
@@ -240,7 +437,17 @@ export function registerChatCapture(
     clearTimeout(timer);
     timer = setTimeout(() => void drainAndUpdate(), DRAIN_DELAY_MS);
   };
-  context.subscriptions.push({ dispose: () => clearTimeout(timer) });
+  let sessionTimer: NodeJS.Timeout | undefined;
+  const scheduleSessionSync = (): void => {
+    clearTimeout(sessionTimer);
+    sessionTimer = setTimeout(() => void drainAndUpdate(), SESSION_SYNC_DELAY_MS);
+  };
+  context.subscriptions.push({
+    dispose: () => {
+      clearTimeout(timer);
+      clearTimeout(sessionTimer);
+    },
+  });
 
   if (folder) {
     const watcher = vscode.workspace.createFileSystemWatcher(
@@ -249,6 +456,18 @@ export function registerChatCapture(
     watcher.onDidCreate(scheduleDrain);
     watcher.onDidChange(scheduleDrain);
     context.subscriptions.push(watcher);
+
+    // Copilot writes each prompt to its session log. Watching it saves a prompt even when the hook did not run.
+    try {
+      const sessionWatcher = vscode.workspace.createFileSystemWatcher(
+        new vscode.RelativePattern(vscode.Uri.file(copilotSessionStateDirectory()), `*/${SESSION_EVENTS_FILE}`),
+      );
+      sessionWatcher.onDidCreate(scheduleSessionSync);
+      sessionWatcher.onDidChange(scheduleSessionSync);
+      context.subscriptions.push(sessionWatcher);
+    } catch (error) {
+      outputChannel.appendLine(`Could not watch Copilot session logs: ${errorMessage(error)}`);
+    }
   }
 
   context.subscriptions.push(

@@ -1,6 +1,7 @@
 import * as vscode from "vscode";
 import { loadMemory, memoryExists, missingMemoryMessage } from "../services/memoryService";
 import { createSafeExportFileName, saveMemoryExport } from "../services/exportService";
+import { saveCapturedPrompts } from "../services/chatCaptureService";
 
 const noWorkspaceMessage = "No workspace folder is open. Please open a project folder and try again.";
 
@@ -19,6 +20,7 @@ export async function exportMemory(outputChannel: vscode.OutputChannel): Promise
       return;
     }
 
+    await saveCapturedPrompts(folder, outputChannel);
     outputChannel.appendLine("Validating project memory...");
     const memory = await loadMemory(folder);
     const destination = await vscode.window.showSaveDialog({

@@ -49,7 +49,9 @@ function capture(raw) {
   }
 
   const text = prompt.length > MAX_PROMPT_CHARS ? prompt.slice(0, MAX_PROMPT_CHARS) : prompt;
-  const id = crypto.createHash("sha256").update(`${sessionId}\n${String(timestamp)}\n${prompt}`).digest("hex").slice(0, 32);
+  // The id depends on the session and the text only. The extension also reads prompts from the
+  // Copilot session log and builds the same id, so a prompt seen both ways is saved once.
+  const id = crypto.createHash("sha256").update(`${sessionId}\n${prompt}`).digest("hex").slice(0, 32);
   const line = `${JSON.stringify({ id, sessionId, capturedAt: capturedAt.toISOString(), text })}\n`;
   fs.appendFileSync(path.join(root, INBOX_RELATIVE), line, { encoding: "utf8", mode: 0o600 });
 }

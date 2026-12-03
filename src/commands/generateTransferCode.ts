@@ -1,6 +1,7 @@
 import * as vscode from "vscode";
 import { createMemoryExportPackage } from "../services/exportService";
 import { loadMemory, memoryExists, missingMemoryMessage } from "../services/memoryService";
+import { saveCapturedPrompts } from "../services/chatCaptureService";
 import { TransferService } from "../services/transferService";
 
 const noWorkspaceMessage = "No workspace folder is open. Please open a project folder and try again.";
@@ -24,8 +25,10 @@ export async function generateTransferCode(
       return;
     }
 
+    await saveCapturedPrompts(folder, outputChannel);
     const memory = await loadMemory(folder);
     const portablePackage = createMemoryExportPackage(memory);
+    outputChannel.appendLine(`Including ${portablePackage.memory.chatPrompts?.length ?? 0} Copilot chat prompt(s).`);
     const entry = await transferService.generateTransferEntry(portablePackage);
     const expiresInMinutes = Math.max(1, Math.round((new Date(entry.expiresAt).getTime() - Date.now()) / 60000));
     const message = `ContextBridge transfer code generated: ${entry.transferCode}\nExpires in ${expiresInMinutes} minutes.`;

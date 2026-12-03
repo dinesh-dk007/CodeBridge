@@ -43,6 +43,12 @@ export interface PortableContextbridgePackage {
       librariesToAvoid: string[];
       additionalInstructions: string[];
     };
+    chatPrompts?: Array<{
+      id: string;
+      sessionId: string;
+      text: string;
+      capturedAt: string;
+    }>;
   };
 }
 

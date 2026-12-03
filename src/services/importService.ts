@@ -89,6 +89,10 @@ export async function importPortablePackage(options: {
   }
 
   await saveMemory(options.folder, result);
+  options.outputChannel.appendLine(
+    `Imported ${options.portablePackage.memory.chatPrompts?.length ?? 0} Copilot chat prompt(s); `
+    + `project memory now holds ${result.chatPrompts?.length ?? 0}.`,
+  );
   options.outputChannel.appendLine("Memory import completed successfully.");
   return "imported";
 }

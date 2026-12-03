@@ -2,6 +2,7 @@ import * as vscode from "vscode";
 import { createMemoryExportPackage } from "../services/exportService";
 import { BackendTransferService } from "../services/backendTransferService";
 import { loadMemory, memoryExists, missingMemoryMessage } from "../services/memoryService";
+import { saveCapturedPrompts } from "../services/chatCaptureService";
 
 const noWorkspaceMessage = "No workspace folder is open. Please open a project folder and try again.";
 
@@ -24,8 +25,10 @@ export async function generateCloudTransferCode(
       return;
     }
 
+    await saveCapturedPrompts(folder, outputChannel);
     const memory = await loadMemory(folder);
     const portablePackage = createMemoryExportPackage(memory);
+    outputChannel.appendLine(`Including ${portablePackage.memory.chatPrompts?.length ?? 0} Copilot chat prompt(s).`);
     const payload = await backendTransferService.createTransfer(portablePackage);
     const expiresAt = new Date(payload.expiresAt);
     const message = `ContextBridge cloud transfer code generated: ${payload.transferCode}\nExpires at ${expiresAt.toLocaleString()}.`;

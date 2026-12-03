@@ -19,8 +19,8 @@ export function createMemoryExportPackage(memory: ProjectMemory): MemoryExportPa
     developmentState: sanitized.developmentState,
     preferences: sanitized.preferences,
   };
-  if (memory.chatPrompts && memory.chatPrompts.length > 0) {
-    portableMemory.chatPrompts = memory.chatPrompts.map((prompt) => ({
+  if (sanitized.chatPrompts && sanitized.chatPrompts.length > 0) {
+    portableMemory.chatPrompts = sanitized.chatPrompts.map((prompt) => ({
       id: prompt.id,
       sessionId: prompt.sessionId,
       capturedAt: prompt.capturedAt,
