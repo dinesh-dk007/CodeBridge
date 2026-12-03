@@ -41,7 +41,9 @@ export async function importUsingTransferCode(
 
     if (lookup.status === "not_found") {
       outputChannel.appendLine(`Transfer code not found: ${normalizedCode}`);
-      await vscode.window.showErrorMessage("Transfer code not found. Make sure you entered the correct code.");
+      await vscode.window.showErrorMessage(
+        "Transfer code not found. Check the code. Local transfer codes work only on the computer that made them; to move memory to another computer, use “Generate Cloud Transfer Code”.",
+      );
       return;
     }
 

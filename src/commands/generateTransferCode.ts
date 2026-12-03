@@ -31,7 +31,7 @@ export async function generateTransferCode(
     outputChannel.appendLine(`Including ${portablePackage.memory.chatPrompts?.length ?? 0} Copilot chat prompt(s).`);
     const entry = await transferService.generateTransferEntry(portablePackage);
     const expiresInMinutes = Math.max(1, Math.round((new Date(entry.expiresAt).getTime() - Date.now()) / 60000));
-    const message = `ContextBridge transfer code generated: ${entry.transferCode}\nExpires in ${expiresInMinutes} minutes.`;
+    const message = `ContextBridge transfer code generated: ${entry.transferCode}\nExpires in ${expiresInMinutes} minutes. Use it in any editor on this computer.`;
 
     outputChannel.appendLine(`Transfer code ${entry.transferCode} saved to the local registry.`);
     outputChannel.appendLine(`Expires at ${entry.expiresAt}.`);
